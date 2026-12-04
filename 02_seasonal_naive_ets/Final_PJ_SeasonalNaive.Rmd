@@ -1,0 +1,71 @@
+---
+title: "Final Project Seasonal Naive"
+author: "Vicky Chen"
+date: "2026-03-06"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Seasonal Naive
+
+The Seasonal Naïve model serves as our low-bar baseline, assuming that future ridership for any given month will exactly replicate the ridership from the same month in the previous year.
+
+### Model Performance:
+
+RMSE: 774,561
+
+MAE: 717,746
+
+MAPE: 6.27%
+
+Cross-Validation RMSE: 909,422
+
+Cross-Validation MAPE: 8.38%
+
+```{r}
+library(dplyr)
+library(lubridate)
+library(forecast)
+library(ggplot2)
+
+df <- read.csv("../data/cleaned_CTA_ridership.csv")
+
+monthly_df <- df %>%
+  mutate(month = floor_date(as.Date(service_date), "month")) %>%
+  group_by(month) %>%
+  summarise(rail_total = sum(rail_boardings, na.rm = TRUE))
+
+rail_ts <- ts(monthly_df$rail_total, start = c(2001, 1), frequency = 12)
+ts_post_covid <- window(rail_ts, start = c(2021, 1))
+
+train_final <- window(ts_post_covid, end = c(2024, 11))
+test_final <- window(ts_post_covid, start = c(2024, 12))
+
+
+model_snaive <- snaive(train_final, h = 12)
+acc_snaive <- accuracy(model_snaive, test_final)
+
+cat("\n=== Baseline (Seasonal Naive) Accuracy ===\n")
+print(acc_snaive)
+
+f_snaive <- function(y, h) { forecast(snaive(y), h = h) }
+cv_errors_snaive <- tsCV(ts_post_covid, f_snaive, h = 12, initial = 24)
+
+rmse_cv_snaive <- sqrt(mean(cv_errors_snaive^2, na.rm = TRUE))
+mape_cv_snaive <- mean(abs(cv_errors_snaive / ts_post_covid), na.rm = TRUE) * 100
+
+cat("\n=== Baseline CV Results (Expanding Window) ===\n")
+cat("CV RMSE:", round(rmse_cv_snaive, 2), "\n")
+cat("CV MAPE:", round(mape_cv_snaive, 2), "%\n")
+
+p_snaive <- autoplot(model_snaive) +
+  autolayer(test_final, series = "Actual Data", linewidth = 1.2) +
+  ggtitle("Baseline Model: Seasonal Naive Forecast") +
+  ylab("Rail Boardings") + xlab("Year") +
+  theme_minimal()
+
+print(p_snaive)
+```

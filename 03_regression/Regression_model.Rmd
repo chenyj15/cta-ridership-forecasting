@@ -1,0 +1,749 @@
+---
+title: "Regression"
+output: html_document
+date: "2026-02-25"
+---
+
+```{r}
+library(tidyverse)
+library(forecast)
+library(lubridate)
+library(Metrics)
+library(ggplot2)
+library(MuMIn)
+```
+
+
+
+```{r}
+# daily data
+daily_df <- read_csv("../data/cleaned_CTA_ridership.csv") %>%
+  mutate(service_date = ymd(service_date)) %>%
+  arrange(service_date)
+
+# convert to monthly data (using sum)
+monthly_df <- daily_df %>%
+  mutate(month_date = floor_date(service_date, "month")) %>%  # floor dates to first day of month
+  group_by(month_date) %>%
+  summarise(rail_boardings = sum(rail_boardings), .groups = 'drop')
+
+# plot daily data
+ggplot(daily_df, aes(x = service_date, y = rail_boardings)) +
+  geom_line(alpha = 0.5) +
+  theme_minimal() +
+  labs(title = "CTA Rail Boardings (Daily)",
+       x = "Date",
+       y = "Daily Boardings")
+
+# plot monthly data
+ggplot(monthly_df, aes(x = month_date, y = rail_boardings)) +
+  geom_line(color = "orange", size = 1) +
+  theme_minimal() +
+  labs(title = "CTA Rail Boardings (Monthly Total)",
+       x = "Date",
+       y = "Monthly Boardings")
+```
+<br>**Data is converted to monthly because 1. The data has both weekly and annual seasonality, while ETS and SARIMA can only handle one seasonality. And we would like to keep the data consistent among all three models. 2. Daily data is noisy due to extreme weather and single-day events. Converting to monthly data can reduce noise.**
+<br>
+
+
+
+## Basic linear regression model 
+
+```{r}
+# Create feature: time index
+basic_df <- monthly_df %>% mutate(time_index = row_number())
+
+# Test: last 12 months
+test_size <- 12
+train_lr <- basic_df %>% head(-test_size)
+test_lr <- basic_df %>% tail(test_size)
+
+# The most basic regression model
+basic_model <- lm(rail_boardings ~ time_index, data = train_lr)
+
+summary(basic_model)
+```
+
+**Slope = -17554: CTA ridership dropping 17,554 boardings per month.**
+<br>
+**Adj. R-squared = 0.1063: the model only explains 11% of the historical variance in ridership, a very poor fit.**
+<br>
+```{r}
+checkresiduals(basic_model)
+```
+<br>
+**Autocorrelation is present in residuals.**
+<br>
+```{r}
+# Predict
+test_lr$predictions <- predict(basic_model, newdata = test_lr)
+
+# Evaluation metrics
+cat("RMSE:", rmse(test_lr$rail_boardings, test_lr$predictions), "\n")
+cat("MAE:", mae(test_lr$rail_boardings, test_lr$predictions), "\n")
+cat("MAPE:", mape(test_lr$rail_boardings, test_lr$predictions) * 100, "%\n")
+
+# Plot
+ggplot() +
+  geom_line(data = basic_df, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  geom_line(data = train_lr, aes(x = month_date, y = predict(basic_model), color = "Trend (Train)"), linetype = "dashed", size = 1) +
+  geom_line(data = test_lr, aes(x = month_date, y = predictions, color = "Forecast (Test)"), size = 1) +
+  geom_vline(xintercept = as.numeric(train_lr$month_date[nrow(train_lr)]), linetype="dotted", color = "gray") +
+  theme_minimal() +
+  scale_color_manual(values = c("Actual" = "black", "Trend (Train)" = "blue", "Forecast (Test)" = "red")) +
+  labs(title = "Basic Linear Trend Regression",
+       x = "Date", y = "Monthly Boardings")
+```
+<br>**The linear regression model drew a single, straight "line of best fit" through the middle of the historical data, continuing on that same downward trajectory into the test set. This model only captures the general trend and misses seasonality and the break in data due to COVID19.**
+
+<br>
+
+## Multiple linear regression model 
+
+```{r}
+# feature engineering
+mlr_df <- monthly_df %>%
+  mutate(
+    # Feature 1: Trend
+    time_index = row_number(),
+    
+    # Feature 2: Seasonality (categorical, 1-12)
+    month = as.factor(month(month_date)),
+    
+    # Feature 3: COVID-19 Structural Break (0: before break, 1: after break)
+    is_post_covid = ifelse(month_date >= ymd("2020-03-01"), 1, 0)
+  )
+
+head(mlr_df)
+```
+
+
+
+```{r}
+# Test: last 12 months
+test_size <- 12
+train_mlr <- mlr_df %>% head(-test_size)
+test_mlr <- mlr_df %>% tail(test_size)
+
+# Fit the multiple linear regression model
+full_model <- lm(rail_boardings ~ time_index + month + is_post_covid, data = train_mlr)
+
+summary(full_model)
+```
+
+<br>**Trend: the coefficient for time_index changed to 26146. Once we control for the COVID crash, the model shows that CTA ridership was actually growing by about 26,146 boardings per month.**<br>
+<br>**Seasonality: January was used as the baseline. The coefficients showed that ridership grows through late summer/early fall, peaks in October, and drops in winter months (Dec and Feb showed no statistical difference from Jan).**<br>
+<br>**COVID flag: the coefficient was -13224987, indicating that the pandemic wiped out over 13.2 million boardings per month, instantly shifting the baseline downward.**<br>
+<br>**Adj. R-squared = 0.9091: after adding seasonality and the COVID flag, the model significantly improved and now explains 91% of the historical variation in ridership.**<br>
+
+```{r}
+checkresiduals(full_model)
+```
+
+<br>
+**Autocorrelation is present in residuals.**
+<br>
+
+```{r}
+# Predict
+test_mlr$predictions <- predict(full_model, newdata = test_mlr)
+train_mlr$fitted <- predict(full_model, newdata = train_mlr)
+
+# Evaluation metrics
+cat("RMSE:", rmse(test_mlr$rail_boardings, test_mlr$predictions), "\n")
+cat("MAE:", mae(test_mlr$rail_boardings, test_mlr$predictions), "\n")
+cat("MAPE:", mape(test_mlr$rail_boardings, test_mlr$predictions) * 100, "%\n")
+
+# Plot
+ggplot() +
+  # Actuals
+  geom_line(data = mlr_df, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  # Train fitted values
+  geom_line(data = train_mlr, aes(x = month_date, y = fitted, color = "Fitted (Train)"), linetype = "dashed", size = 0.8) +
+  # Test predictions
+  geom_line(data = test_mlr, aes(x = month_date, y = predictions, color = "Forecast (Test)"), size = 1.2) +
+  geom_vline(xintercept = as.numeric(train_mlr$month_date[nrow(train_mlr)]), linetype="dotted", color = "gray", size = 1) +
+  theme_minimal() +
+  scale_color_manual(values = c("Actual" = "black", "Fitted (Train)" = "blue", "Forecast (Test)" = "red")) +
+  labs(title = "Monthly Rail Boardings: Multiple Regression Model",
+       subtitle = "Features: Trend + Monthly Seasonality + COVID Indicator",
+       x = "Date", y = "Monthly Boardings")
+```
+
+<br>**The multiple linear regression model better captured the data structure, showing seasonality and adjusting to the COVID break. However, we can see that the COVID break still led to errors, and the predicted values is significantly lower than the actual values.**
+
+
+
+```{r}
+data.frame(
+  models = c("Simple LR","Multiple LR"),
+  Adj_r2 = c(summary(basic_model)$adj.r.squared, summary(full_model)$adj.r.squared),
+  RSE = c(summary(basic_model)$sigma, summary(full_model)$sigma),
+  RMSE = c(rmse(test_lr$rail_boardings, test_lr$predictions), rmse(test_mlr$rail_boardings, test_mlr$predictions)),
+  MAE = c(mae(test_lr$rail_boardings, test_lr$predictions), mae(test_mlr$rail_boardings, test_mlr$predictions)),
+  MAPE = c(mape(test_lr$rail_boardings, test_lr$predictions) * 100, mape(test_mlr$rail_boardings, test_mlr$predictions) * 100)
+)
+```
+
+**The MLR model was significantly better in fitting the training data, with residual standard error dropped from 4.16 million in the simple model to 1.32 million in the MLR model. However, we found that the simple model performed slightly better on the test set. This is because 1. the downward line fitted by the simple model reached a very low point by 2024/2025 and happened to intersect with the depressed, post-COVID ridership numbers by coincidence. 2. The MLR model is deterministic and struggles with complex recoveries. The rigid -13.2M penalty might be forcing its recent predictions a bit too low, causing higher error in predictions.**
+<br>
+
+
+## MLR with Interaction Terms 
+
+<br>**Adding interaction terms breaks two assumptions made by the previous model. 1. Ridership was growing at the same rate (+26,000 boardings per month) after COVID as it was before COVID. 2. The magnitude of seasonality stays the same before and after COVID.**<br>
+```{r}
+# fit model with interactions
+interaction_model <- lm(rail_boardings ~ time_index * is_post_covid + month * is_post_covid, data = train_mlr)
+
+summary(interaction_model)
+```
+
+<br>**Trend: for pre-covid, the model calculated a 24,452 monthly growth in boardings. For post-covid, the model decided that the growth trend increased by 116,221 compared to the old trend. And the growth is statistically significant.**<br>
+<br>**Seasonality: for post-covid, none of the coefficients are statistically significant, which suggests that seasonality remained roughly the same before and after covid.**<br>
+<br>**COVID flag: the coefficient was -43146154. The number is massive because the post-covid trendline is very steep and would start 43 million boardings lower than the pre-covid line if drawn back to the start of the time series.**<br>
+
+```{r}
+checkresiduals(interaction_model)
+```
+
+<br>
+**Autocorrelation is present in residuals.**
+<br>
+
+```{r}
+# Predict
+test_mlr$predictions2 <- predict(interaction_model, newdata = test_mlr)
+train_mlr$fitted2 <- predict(interaction_model, newdata = train_mlr)
+
+# Evaluation
+cat("RMSE:", rmse(test_mlr$rail_boardings, test_mlr$predictions2), "\n")
+cat("MAE:", mae(test_mlr$rail_boardings, test_mlr$predictions2), "\n")
+cat("MAPE:", mape(test_mlr$rail_boardings, test_mlr$predictions2) * 100, "%\n")
+
+# Plot
+ggplot() +
+  geom_line(data = train_mlr, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  geom_line(data = test_mlr, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  geom_line(data = train_mlr, aes(x = month_date, y = fitted2, color = "Fitted (Train)"), linetype = "dashed", size = 0.8) +
+  geom_line(data = test_mlr, aes(x = month_date, y = predictions2, color = "Forecast (Test)"), size = 1.2) +
+  geom_vline(xintercept = as.numeric(train_mlr$month_date[nrow(train_mlr)]), linetype="dotted", color = "gray", size = 1) +
+  theme_minimal() +
+  scale_color_manual(values = c("Actual" = "black", "Fitted (Train)" = "blue", "Forecast (Test)" = "red")) +
+  labs(title = "Monthly Rail Boardings: Regression with Interactions (Trend and Seasonality)",
+       x = "Date", y = "Monthly Boardings")
+```
+
+<br>**From the plot, we can see that the model fitted better to training data that's post-covid, and the predicted values are more similar to actual values compared to the previous model.**<br>
+
+
+```{r}
+data.frame(
+  models = c("Simple LR", "Multiple LR", "MLR with Interaction"),
+  Adj_r2 = c(summary(basic_model)$adj.r.squared, summary(full_model)$adj.r.squared, summary(interaction_model)$adj.r.squared),
+  RSE = c(summary(basic_model)$sigma, summary(full_model)$sigma, summary(interaction_model)$sigma),
+  RMSE = c(rmse(test_lr$rail_boardings, test_lr$predictions), rmse(test_mlr$rail_boardings, test_mlr$predictions), rmse(test_mlr$rail_boardings, test_mlr$predictions2)),
+  MAE = c(mae(test_lr$rail_boardings, test_lr$predictions), mae(test_mlr$rail_boardings, test_mlr$predictions), mae(test_mlr$rail_boardings, test_mlr$predictions2)),
+  MAPE = c(mape(test_lr$rail_boardings, test_lr$predictions) * 100, mape(test_mlr$rail_boardings, test_mlr$predictions) * 100, mape(test_mlr$rail_boardings, test_mlr$predictions2) * 100)
+)
+```
+
+<br>
+**Comparing to previous models, this model fitted the training data better (higher adj. r^2 and lower RSE) and predicted the testing data better (lower RMSE, MAE, and MAPE). Since the is_post_covid:month interaction terms are universally statistically insignificant, we will drop the seasonality interaction term to remove noise and unnecessary complexity of the model.**
+<br>
+
+
+## Final MLR Model
+
+<br>**Keep trend interaction term, remove seasonality interaction term.**
+<br>
+```{r}
+# Final model
+final_model <- lm(rail_boardings ~ time_index * is_post_covid + month, data = train_mlr)
+
+summary(final_model)
+```
+
+```{r}
+checkresiduals(final_model)
+```
+
+
+```{r}
+# Predict
+test_mlr$predictions3 <- predict(final_model, newdata = test_mlr)
+train_mlr$fitted3 <- predict(final_model, newdata = train_mlr)
+
+# Evaluation
+cat("RMSE:", rmse(test_mlr$rail_boardings, test_mlr$predictions3), "\n")
+cat("MAE:", mae(test_mlr$rail_boardings, test_mlr$predictions3), "\n")
+cat("MAPE:", mape(test_mlr$rail_boardings, test_mlr$predictions3) * 100, "%\n")
+```
+
+```{r}
+preds_95 <- predict(final_model, newdata = test_mlr, interval = "prediction", level = 0.95)
+test_mlr$mlr2_lower_95 <- preds_95[, "lwr"]
+test_mlr$mlr2_upper_95 <- preds_95[, "upr"]
+
+# Plot
+ggplot() +
+  geom_line(data = train_mlr, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  geom_line(data = test_mlr, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  geom_line(data = train_mlr, aes(x = month_date, y = fitted3, color = "Fitted (Train)"), linetype = "dashed", size = 0.8) +
+  geom_ribbon(data = test_mlr, aes(x = month_date, ymin = mlr2_lower_95, ymax = mlr2_upper_95), fill = "red", alpha = 0.15) +
+  geom_line(data = test_mlr, aes(x = month_date, y = predictions3, color = "Forecast (Test)"), size = 1.2) +
+  geom_vline(xintercept = as.numeric(train_mlr$month_date[nrow(train_mlr)]), linetype="dotted", color = "gray", size = 1) +
+  theme_minimal() +
+  scale_color_manual(values = c("Actual" = "black", "Fitted (Train)" = "blue", "Forecast (Test)" = "red")) +
+  labs(title = "Monthly Rail Boardings: Regression with Interactions (Trend Only)",
+       x = "Date", y = "Monthly Boardings")
+```
+
+
+```{r}
+data.frame(
+  models = c("Simple LR", "Multiple LR", "MLR with Interaction", "Final MLR Model"),
+  Adj_r2 = c(summary(basic_model)$adj.r.squared, summary(full_model)$adj.r.squared, summary(interaction_model)$adj.r.squared, summary(final_model)$adj.r.squared),
+  RSE = c(summary(basic_model)$sigma, summary(full_model)$sigma, summary(interaction_model)$sigma, summary(final_model)$sigma),
+  RMSE = c(rmse(test_lr$rail_boardings, test_lr$predictions), rmse(test_mlr$rail_boardings, test_mlr$predictions), rmse(test_mlr$rail_boardings, test_mlr$predictions2), rmse(test_mlr$rail_boardings, test_mlr$predictions3)),
+  MAE = c(mae(test_lr$rail_boardings, test_lr$predictions), mae(test_mlr$rail_boardings, test_mlr$predictions), mae(test_mlr$rail_boardings, test_mlr$predictions2), mae(test_mlr$rail_boardings, test_mlr$predictions3)),
+  MAPE = c(mape(test_lr$rail_boardings, test_lr$predictions) * 100, mape(test_mlr$rail_boardings, test_mlr$predictions) * 100, mape(test_mlr$rail_boardings, test_mlr$predictions2) * 100, mape(test_mlr$rail_boardings, test_mlr$predictions3) * 100)
+)
+```
+
+<br>
+**The final multiple linear regression model we fitted is rail_boardings ~ time_index * is_post_covid + month. And the evaluation metrics of this model will be used as benchmarks for our Exponential Smoothing and SARIMA models.**
+<br>
+
+
+## Cross Validation 
+
+```{r}
+# 1. Ensure your data is ready (assuming monthly_df is built as before)
+# It should contain: rail_boardings, time_index, is_post_covid, month, month_date
+
+total_months <- nrow(mlr_df)
+horizon <- 1          # Predict 1 month ahead
+test_steps <- 36      # We will test over the final 36 months
+initial_train_size <- total_months - test_steps
+window_size <- initial_train_size  # The fixed size for the sliding window
+
+# 2. Create an empty data frame to store results
+cv_results <- data.frame(
+  date = as.Date(character()),
+  model_type = character(),
+  rmse = numeric(),
+  mae = numeric(),
+  mape = numeric()
+)
+
+# 3. The CV Loop
+for (i in seq(initial_train_size, total_months - horizon)) {
+  
+  # --- Setup the data for this step ---
+  test_idx <- (i + 1):(i + horizon)
+  current_test <- mlr_df[test_idx, ]
+  
+  # A. Expanding Window Training Data (Row 1 to i)
+  train_exp <- mlr_df[1:i, ]
+  
+  # B. Sliding Window Training Data (Row [i - window_size + 1] to i)
+  train_slide <- mlr_df[(i - window_size + 1):i, ]
+  
+  # --- Fit Models ---
+  formula <- rail_boardings ~ time_index * is_post_covid + month
+  model_exp <- lm(formula, data = train_exp)
+  model_slide <- lm(formula, data = train_slide)
+  
+  # --- Predict ---
+  pred_exp <- predict(model_exp, newdata = current_test)
+  pred_slide <- predict(model_slide, newdata = current_test)
+  
+  # --- Record Metrics for Expanding Window ---
+  cv_results <- rbind(cv_results, data.frame(
+    date = current_test$month_date[1],
+    model_type = "Expanding",
+    rmse = rmse(current_test$rail_boardings, pred_exp),
+    mae = mae(current_test$rail_boardings, pred_exp),
+    mape = mape(current_test$rail_boardings, pred_exp)
+  ))
+  
+  # --- Record Metrics for Sliding Window ---
+  cv_results <- rbind(cv_results, data.frame(
+    date = current_test$month_date[1],
+    model_type = "Sliding",
+    rmse = rmse(current_test$rail_boardings, pred_slide),
+    mae = mae(current_test$rail_boardings, pred_slide),
+    mape = mape(current_test$rail_boardings, pred_slide)
+  ))
+}
+
+# 4. View Average Metrics
+cv_summary <- cv_results %>%
+  group_by(model_type) %>%
+  summarise(
+    Avg_RMSE = mean(rmse),
+    Avg_MAE = mean(mae),
+    Avg_MAPE = mean(mape) * 100
+  )
+print(cv_summary)
+```
+
+**The difference between expanding window and sliding window is very little because we included the is_post_covid dummy variable in our model. The model already separates the old data and the new data without getting confused. In this case, using expanding window keeps slightly more data and leads to lower average error in predictions.**
+<br>
+```{r}
+# plot RMSE
+ggplot(cv_results, aes(x = date, y = rmse, color = model_type, shape = model_type)) +
+  geom_line(size = 1, alpha = 0.7) +
+  geom_point(size = 3) +
+  theme_minimal() +
+  scale_color_manual(values = c("Expanding" = "blue", "Sliding" = "red")) +
+  labs(
+    title = "Cross-Validation Comparison: Expanding vs. Sliding Window (RMSE)",
+    subtitle = paste("1-Step Ahead Forecasts over the last", test_steps, "months"),
+    x = "Forecast Date",
+    y = "RMSE",
+    color = "CV Method",
+    shape = "CV Method"
+  ) +
+  theme(legend.position = "bottom")
+```
+```{r}
+# plot MAPE
+ggplot(cv_results, aes(x = date, y = mape * 100, color = model_type, shape = model_type)) +
+  geom_line(size = 1, alpha = 0.7) +
+  geom_point(size = 3) +
+  theme_minimal() +
+  scale_color_manual(values = c("Expanding" = "blue", "Sliding" = "red")) +
+  labs(
+    title = "Cross-Validation Comparison: Expanding vs. Sliding Window (MAPE)",
+    subtitle = paste("1-Step Ahead Forecasts over the last", test_steps, "months"),
+    x = "Forecast Date",
+    y = "MAPE (%)",
+    color = "CV Method",
+    shape = "CV Method"
+  ) +
+  theme(legend.position = "bottom")
+```
+
+<br>
+
+## Additional Models: GLS
+
+<br>
+```{r}
+library(nlme)
+
+# Fit GLS with MA(2) correlation
+gls_model <- gls(rail_boardings ~ time_index * is_post_covid + month, 
+                 data = train_mlr, 
+                 correlation = corARMA(q = 2, form = ~ time_index))
+
+summary(gls_model)
+```
+
+```{r}
+# Predict and evaluate
+test_mlr$gls_preds <- predict(gls_model, newdata = test_mlr)
+
+cat("RMSE:", rmse(test_mlr$rail_boardings, test_mlr$gls_preds), "\n")
+cat("MAE:", mae(test_mlr$rail_boardings, test_mlr$gls_preds), "\n")
+cat("MAPE:", mape(test_mlr$rail_boardings, test_mlr$gls_preds) * 100, "%\n")
+```
+
+```{r}
+gls_sigma <- gls_model$sigma
+
+# Calculate 95% Confidence Interval (z = 1.96)
+test_mlr$gls_lower_95 <- test_mlr$gls_preds - (1.96 * gls_sigma)
+test_mlr$gls_upper_95 <- test_mlr$gls_preds + (1.96 * gls_sigma)
+
+ggplot() +
+  # Plot Actuals (Train and Test)
+  geom_line(data = train_mlr, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  geom_line(data = test_mlr, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  # Plot Fitted
+  geom_line(data = train_mlr, aes(x = month_date, y = fitted(gls_model), color = "Fitted"), linetype = "dashed", size = 0.8) +
+  # Plot Confidence Interval
+  geom_ribbon(data = test_mlr, aes(x = month_date, ymin = gls_lower_95, ymax = gls_upper_95), fill = "red", alpha = 0.15) +
+  # Plot GLS Forecast
+  geom_line(data = test_mlr, aes(x = month_date, y = gls_preds, color = "GLS Forecast"), size = 1.2, linetype = "dashed") +
+  # Vertical line for Train/Test Split
+  geom_vline(xintercept = as.numeric(train_mlr$month_date[nrow(train_mlr)]), linetype="dotted", color = "gray", size = 1) +
+  theme_minimal() +
+  scale_color_manual(values = c("Actual" = "black", "Fitted" = "blue", "GLS Forecast" = "red")) +
+  labs(title = "GLS with MA(2) Errors",
+       x = "Date", y = "Monthly Boardings", color = "Legend")
+```
+
+```{r}
+checkresiduals(gls_model)
+```
+
+
+```{r}
+data.frame(
+  models = c("Simple LR", "Multiple LR", "MLR with Interaction", "Final MLR Model", "GLS"),
+  
+  Adj_r2 = c(summary(basic_model)$adj.r.squared, summary(full_model)$adj.r.squared, summary(interaction_model)$adj.r.squared, summary(final_model)$adj.r.squared, "-"),
+  
+  RSE = c(summary(basic_model)$sigma, summary(full_model)$sigma, summary(interaction_model)$sigma, summary(final_model)$sigma, summary(gls_model)$sigma),
+  
+  RMSE = c(rmse(test_lr$rail_boardings, test_lr$predictions), rmse(test_mlr$rail_boardings, test_mlr$predictions), rmse(test_mlr$rail_boardings, test_mlr$predictions2), rmse(test_mlr$rail_boardings, test_mlr$predictions3), rmse(test_mlr$rail_boardings, test_mlr$gls_preds)),
+  
+  MAE = c(mae(test_lr$rail_boardings, test_lr$predictions), mae(test_mlr$rail_boardings, test_mlr$predictions), mae(test_mlr$rail_boardings, test_mlr$predictions2), mae(test_mlr$rail_boardings, test_mlr$predictions3), mae(test_mlr$rail_boardings, test_mlr$gls_preds)),
+  
+  MAPE = c(mape(test_lr$rail_boardings, test_lr$predictions) * 100, mape(test_mlr$rail_boardings, test_mlr$predictions) * 100, mape(test_mlr$rail_boardings, test_mlr$predictions2) * 100, mape(test_mlr$rail_boardings, test_mlr$predictions3) * 100, mape(test_mlr$rail_boardings, test_mlr$gls_preds) * 100)
+  
+)
+```
+
+
+
+
+<br>
+
+## Additional Models: Regression with ARIMA errors
+
+<br>
+```{r}
+# Create the 'xreg' matrices (expanding factors into dummy columns)
+# The [,-1] removes the intercept column, as auto.arima handles its own intercept
+xreg_train <- model.matrix(~ time_index * is_post_covid + month, data = train_mlr)[,-1]
+xreg_test  <- model.matrix(~ time_index * is_post_covid + month, data = test_mlr)[,-1]
+
+# Fit the Dynamic Regression
+# We pass the raw target variable, and the matrix of features to xreg
+arima_err_model <- auto.arima(train_mlr$rail_boardings, xreg = xreg_train)
+
+summary(arima_err_model)
+```
+
+
+```{r}
+# Predict 
+arima_forecast <- forecast(arima_err_model, h = test_size, xreg = xreg_test)
+test_mlr$arima_preds <- as.numeric(arima_forecast$mean)
+
+cat("RMSE:", rmse(test_mlr$rail_boardings, test_mlr$arima_preds), "\n")
+cat("MAE:", mae(test_mlr$rail_boardings, test_mlr$arima_preds), "\n")
+cat("MAPE:", mape(test_mlr$rail_boardings, test_mlr$arima_preds) * 100, "%\n")
+```
+
+```{r}
+test_mlr$arima_lower_95 <- as.numeric(arima_forecast$lower[, 2])
+test_mlr$arima_upper_95 <- as.numeric(arima_forecast$upper[, 2])
+
+ggplot() +
+  # Plot Actuals (Train and Test)
+  geom_line(data = train_mlr, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  geom_line(data = test_mlr, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  # Plot Fitted
+  geom_line(data = train_mlr, aes(x = month_date, y = fitted(arima_err_model), color = "Fitted"), linetype = "dashed", size = 0.8) +
+  # Plot Confidence Intervals (Lighter red)
+  geom_ribbon(data = test_mlr, aes(x = month_date, ymin = arima_lower_95, ymax = arima_upper_95), fill = "red", alpha = 0.15) +
+  # Plot ARIMA Errors Forecast
+  geom_line(data = test_mlr, aes(x = month_date, y = arima_preds, color = "ARIMA Errors Forecast"), size = 1.2, linetype = "dashed") +
+  # Vertical line for Train/Test Split
+  geom_vline(xintercept = as.numeric(train_mlr$month_date[nrow(train_mlr)]), linetype="dotted", color = "gray", size = 1) +
+  theme_minimal() +
+  scale_color_manual(values = c("Actual" = "black", "Fitted" = "blue", "ARIMA Errors Forecast" = "red")) +
+  labs(title = "Regression with ARIMA Errors:",
+       x = "Date", y = "Monthly Boardings", color = "Legend")
+```
+
+
+
+
+
+```{r}
+checkresiduals(arima_err_model)
+```
+
+```{r}
+model_comparison <- data.frame(
+  models = c("Simple LR", "Multiple LR", "MLR with Interaction", "Final MLR Model", "GLS", "ARIMA Errors"),
+  
+  Adj_r2 = c(
+    summary(basic_model)$adj.r.squared, 
+    summary(full_model)$adj.r.squared, 
+    summary(interaction_model)$adj.r.squared, 
+    summary(final_model)$adj.r.squared, 
+    "-",
+    "-"  
+  ),
+  
+  RSE = c(
+    summary(basic_model)$sigma, 
+    summary(full_model)$sigma, 
+    summary(interaction_model)$sigma, 
+    summary(final_model)$sigma, 
+    gls_model$sigma,
+    sqrt(arima_err_model$sigma2) 
+  ),
+  
+  RMSE = c(
+    rmse(test_lr$rail_boardings, test_lr$predictions), 
+    rmse(test_mlr$rail_boardings, test_mlr$predictions), 
+    rmse(test_mlr$rail_boardings, test_mlr$predictions2), 
+    rmse(test_mlr$rail_boardings, test_mlr$predictions3), 
+    rmse(test_mlr$rail_boardings, test_mlr$gls_preds),
+    rmse(test_mlr$rail_boardings, test_mlr$arima_preds)
+  ),
+  
+  MAE = c(
+    mae(test_lr$rail_boardings, test_lr$predictions), 
+    mae(test_mlr$rail_boardings, test_mlr$predictions), 
+    mae(test_mlr$rail_boardings, test_mlr$predictions2), 
+    mae(test_mlr$rail_boardings, test_mlr$predictions3), 
+    mae(test_mlr$rail_boardings, test_mlr$gls_preds),
+    mae(test_mlr$rail_boardings, test_mlr$arima_preds)
+  ),
+  
+  MAPE = c(
+    mape(test_lr$rail_boardings, test_lr$predictions) * 100, 
+    mape(test_mlr$rail_boardings, test_mlr$predictions) * 100, 
+    mape(test_mlr$rail_boardings, test_mlr$predictions2) * 100, 
+    mape(test_mlr$rail_boardings, test_mlr$predictions3) * 100, 
+    mape(test_mlr$rail_boardings, test_mlr$gls_preds) * 100,
+    mape(test_mlr$rail_boardings, test_mlr$arima_preds) * 100
+  ),
+  
+  AICc = c(
+    AICc(basic_model),
+    AICc(full_model),
+    AICc(interaction_model),
+    AICc(final_model),
+    AICc(gls_model),
+    arima_err_model$aicc
+  )
+)
+
+print(model_comparison)
+```
+
+**Note: do not compare the AICc value of GLS model to that of the ARIMA errors model.**
+<br>
+
+## Best Model: Regression with ARIMA errors (with Box-Cox Transformation)
+
+```{r}
+arima_bc <- auto.arima(train_mlr$rail_boardings, xreg = xreg_train, lambda = "auto")
+
+summary(arima_bc)
+```
+
+
+```{r}
+checkresiduals(arima_bc)
+```
+
+**Residual resemble white noise.**
+
+```{r}
+# Predict 
+arima_bc_forecast <- forecast(arima_bc, h = test_size, xreg = xreg_test)
+test_mlr$arima_bc_preds <- as.numeric(arima_bc_forecast$mean)
+
+cat("RMSE:", rmse(test_mlr$rail_boardings, test_mlr$arima_bc_preds), "\n")
+cat("MAE:", mae(test_mlr$rail_boardings, test_mlr$arima_bc_preds), "\n")
+cat("MAPE:", mape(test_mlr$rail_boardings, test_mlr$arima_bc_preds) * 100, "%\n")
+```
+
+
+
+```{r}
+test_mlr$arima_bc_lower_95 <- as.numeric(arima_bc_forecast$lower[, 2])
+test_mlr$arima_bc_upper_95 <- as.numeric(arima_bc_forecast$upper[, 2])
+
+ggplot() +
+  # Plot Actuals (Train and Test)
+  geom_line(data = train_mlr, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  geom_line(data = test_mlr, aes(x = month_date, y = rail_boardings, color = "Actual"), size = 1) +
+  # Plot Fitted
+  geom_line(data = train_mlr, aes(x = month_date, y = fitted(arima_bc), color = "Fitted"), linetype = "dashed", size = 0.8) +
+  # Plot Confidence Intervals (Lighter red)
+  geom_ribbon(data = test_mlr, aes(x = month_date, ymin = arima_bc_lower_95, ymax = arima_bc_upper_95), fill = "red", alpha = 0.15) +
+  # Plot ARIMA Errors Forecast
+  geom_line(data = test_mlr, aes(x = month_date, y = arima_bc_preds, color = "ARIMA Errors Forecast"), size = 1.2, linetype = "dashed") +
+  # Vertical line for Train/Test Split
+  geom_vline(xintercept = as.numeric(train_mlr$month_date[nrow(train_mlr)]), linetype="dotted", color = "gray", size = 1) +
+  theme_minimal() +
+  scale_color_manual(values = c("Actual" = "black", "Fitted" = "blue", "ARIMA Errors Forecast" = "red")) +
+  labs(title = "Regression with ARIMA Errors:",
+       x = "Date", y = "Monthly Boardings", color = "Legend")
+```
+
+
+```{r}
+model_comparison <- data.frame(
+  models = c("Simple LR", "Multiple LR", "MLR with Interaction", "Final MLR Model", "GLS", "ARIMA Errors", "ARIMA Errors With BC"),
+  
+  Adj_r2 = c(
+    summary(basic_model)$adj.r.squared, 
+    summary(full_model)$adj.r.squared, 
+    summary(interaction_model)$adj.r.squared, 
+    summary(final_model)$adj.r.squared, 
+    "-",
+    "-",
+    "-"
+  ),
+  
+  RSE = c(
+    summary(basic_model)$sigma, 
+    summary(full_model)$sigma, 
+    summary(interaction_model)$sigma, 
+    summary(final_model)$sigma, 
+    gls_model$sigma,
+    sqrt(arima_err_model$sigma2),
+    sqrt(arima_bc$sigma2)
+  ),
+  
+  RMSE = c(
+    rmse(test_lr$rail_boardings, test_lr$predictions), 
+    rmse(test_mlr$rail_boardings, test_mlr$predictions), 
+    rmse(test_mlr$rail_boardings, test_mlr$predictions2), 
+    rmse(test_mlr$rail_boardings, test_mlr$predictions3), 
+    rmse(test_mlr$rail_boardings, test_mlr$gls_preds),
+    rmse(test_mlr$rail_boardings, test_mlr$arima_preds),
+    rmse(test_mlr$rail_boardings, test_mlr$arima_bc_preds)
+  ),
+  
+  MAE = c(
+    mae(test_lr$rail_boardings, test_lr$predictions), 
+    mae(test_mlr$rail_boardings, test_mlr$predictions), 
+    mae(test_mlr$rail_boardings, test_mlr$predictions2), 
+    mae(test_mlr$rail_boardings, test_mlr$predictions3), 
+    mae(test_mlr$rail_boardings, test_mlr$gls_preds),
+    mae(test_mlr$rail_boardings, test_mlr$arima_preds),
+    mae(test_mlr$rail_boardings, test_mlr$arima_bc_preds)
+  ),
+  
+  MAPE = c(
+    mape(test_lr$rail_boardings, test_lr$predictions) * 100, 
+    mape(test_mlr$rail_boardings, test_mlr$predictions) * 100, 
+    mape(test_mlr$rail_boardings, test_mlr$predictions2) * 100, 
+    mape(test_mlr$rail_boardings, test_mlr$predictions3) * 100, 
+    mape(test_mlr$rail_boardings, test_mlr$gls_preds) * 100,
+    mape(test_mlr$rail_boardings, test_mlr$arima_preds) * 100,
+    mape(test_mlr$rail_boardings, test_mlr$arima_bc_preds) * 100
+  ),
+  
+  AICc = c(
+    AICc(basic_model),
+    AICc(full_model),
+    AICc(interaction_model),
+    AICc(final_model),
+    AICc(gls_model),
+    arima_err_model$aicc,
+    arima_bc$aicc
+  )
+)
+
+print(model_comparison)
+```
+
+
+
+

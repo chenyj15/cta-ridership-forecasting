@@ -41,7 +41,6 @@ vignettes/*.pdf
 .env
 
 # pkgdown site
-docs/
 
 # translation temp files
 po/*~
@@ -53,3 +52,4 @@ rsconnect/
 src/*.o
 src/*.so
 src/*.dll
+.DS_Store

@@ -1,0 +1,635 @@
+---
+title: "TSA Final Project - SARIMA"
+author: "Ginger Zhou"
+date: "2026-02-25"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+### Objective    
+We aim to capture the autocorrelations, trends, and seasonality in the CTA Rail ridership data using a Seasonal ARIMA model, providing data-driven recommendations for resource allocation.
+
+### Pre-Modeling Preparation    
+First, we aggregate the daily rail boardings into monthly totals and fit a baseline auto.arima() model to the entire dataset (2001–2025)  to demonstrate how the COVID-19 shock disrupts a single global model.
+
+```{r}
+# Load libraries
+library(dplyr)
+library(lubridate)
+library(forecast)
+library(ggplot2)
+library(tidyr)
+library(tseries)
+library(zoo)
+```
+
+
+```{r}
+# read data (daily cleaned file)
+df <- read.csv("../data/cleaned_CTA_ridership.csv")
+df$service_date <- as.Date(df$service_date)
+
+# aggregate to monthly rail boardings
+monthly_rail <- df %>%
+  mutate(month = floor_date(service_date, "month")) %>%
+  group_by(month) %>%
+  summarise(rail_boardings = sum(rail_boardings, na.rm = TRUE)) %>%
+  arrange(month)
+```
+
+
+```{r}
+# create monthly ts
+ts_rail <- ts(monthly_rail$rail_boardings,
+              start = c(2001, 1),
+              frequency = 12)
+```
+
+```{r}
+# check head and tail of the series
+head(ts_rail)
+tail(ts_rail)
+```
+
+#### Exploratory Analysis
+
+```{r}
+autoplot(ts_rail) +
+  ggtitle("Monthly CTA Rail Boardings") +
+  xlab("Year") + ylab("Boardings")
+```
+
+```{r}
+# stl decomposition
+fit_stl <- stl(ts_rail, s.window = "periodic")
+autoplot(fit_stl)
+```
+
+**Result Interpretation**   
+
+We use STL decomposition of the monthly rail ridership series to separate long-run movements from recurring seasonal patterns and irregular shocks. The decomposition highlights three key features. First, the trend component exhibits a clear structural break around early 2020, with a sharp drop in the underlying ridership level followed by a gradual recovery toward a lower post-COVID baseline. Second, the seasonal component shows a strong and persistent annual pattern (month-of-year effects), indicating that ridership follows a stable within-year cycle that should be explicitly modeled using seasonal terms. Third, the remainder component spikes dramatically during the COVID onset period, consistent with an extreme, outlier-like shock that is not representative of typical variation. Together, these findings motivate (i) monthly seasonal modeling with period 12 and (ii) treating COVID as a regime shift by analyzing pre- and post-COVID periods separately.
+
+
+```{r}
+# check stationarity
+adf.test(ts_rail)
+```
+Since ADF test shows a p-value of $0.5431$, we fail to reject the null hypothesis of non-stationary data. Hence, we need to transform the data to become stationary. 
+
+#### Train-Test Split
+
+```{r}
+# divide the series into pre and post Covid period
+pre_covid  <- window(ts_rail, end = c(2020, 2))
+post_covid <- window(ts_rail, start = c(2021, 1))
+
+c(mean_pre = mean(pre_covid), mean_post = mean(post_covid))
+c(sd_pre   = sd(pre_covid),   sd_post  = sd(post_covid))
+```
+
+To assess the potential structural break associated with the COVID-19 pandemic, we partition the monthly rail ridership series into two regimes: a pre-COVID period ending in February 2020 and a post-COVID period starting in January 2021. The year 2020 is treated as a transition period and excluded from modeling.
+
+Summary statistics reveal a substantial level shift after COVID. The average monthly rail boardings decreased from 17,450,271 (pre-COVID) to 9,365,416 (post-COVID), representing an approximate 46% decline. In contrast, the standard deviation remains similar across regimes (2,202,478 pre-COVID vs. 2,217,902 post-COVID), suggesting that while the overall ridership level dropped sharply, the absolute magnitude of month-to-month variability did not change as substantially.
+
+This evidence supports treating COVID as a structural break and motivates regime-specific modeling: the pre-COVID model is used to **characterize historical dynamics for interpretation**, while the post-COVID model is used for **forecasting to better reflect the current ridership regime** and satisfy the parameter stability assumptions underlying ARIMA-based methods.
+
+#### Variance Stablization
+
+```{r}
+# check for box-cox transformation parameter
+lambda_pre <- BoxCox.lambda(pre_covid)
+lambda_pre
+lambda_post <- BoxCox.lambda(post_covid)
+lambda_post
+```
+
+**Result Interpretation**    
+We computed the Box–Cox transformation parameter λ separately for the pre- and post-COVID regimes to assess whether variance stabilization is warranted prior to ARIMA-type modeling. The estimated λ differs across regimes (pre-COVID: $\lambda = -0.436$; $\lambda = 0.831$), consistent with a regime shift in both level and variability structure.
+
+For the pre-COVID period, we do not apply a Box–Cox transformation. This phase is used primarily as an interpretive baseline for historical dynamics and regime comparison (rather than for forecasting), so we prioritize interpretability in original ridership units and comparability of seasonal patterns across regimes. Moreover, applying a regime-specific transformation (especially with a negative $\lambda$) would place the pre-COVID model on a different scale and could obscure the magnitude of seasonal peaks that are central to the pre- vs post-COVID comparison.
+
+For the post-COVID period, $\lambda$ is relatively close to 1, suggesting that a transformation is not strictly required. However, because post-COVID forecasting is our primary objective and the post-COVID series may still exhibit changes in variance and occasional extremes, we treat Box–Cox as a variance-stabilizing option. Accordingly, we fit both transformed and un-transformed post-COVID SARIMA specifications and select the version with better model adequacy based on residual diagnostics (e.g., residual ACF and Ljung–Box) and overall stability of forecast behavior.
+
+### Pre-Covid Modeling
+
+We first fit a pre-COVID SARIMA baseline model, then validated adequacy using residual diagnostics.
+
+```{r}
+cat("\n Suggested Non-Seasonal Differencing for Pre-Covid Section:", ndiffs(pre_covid))
+cat("\n Suggested Seasonal Differencing for Pre-Covid Section:", nsdiffs(pre_covid))
+```
+
+```{r}
+d_pre <- 1
+D_pre <- 1
+
+x_pre <- diff(pre_covid, differences = d_pre)
+x_pre <- diff(x_pre, lag = 12, differences = D_pre)
+```
+
+```{r}
+Acf(x_pre, main = "Pre-COVID: ACF after differencing")
+Pacf(x_pre, main = "Pre-COVID: PACF after differencing")
+source("eacf.R")
+eacf(x_pre)
+```
+
+For the pre-COVID regime, we focus on a parsimonious descriptive baseline rather than perfect residual whiteness, since the long historical period likely contains gradual structural evolution and external shocks that a single stationary SARIMA model cannot fully capture. After applying one non-seasonal and one seasonal difference (d = 1, D = 1 at period 12), we inspected the ACF/PACF and the EACF table of the differenced series.
+
+The EACF indicates that models with q = 0 are not supported (entries marked ‘x’), while a broad region of ‘o’ values begins at q ≈ 1 across small AR orders, suggesting that a low-order MA component is needed and that a parsimonious choice is q = 1 with small p. The ACF of the differenced series also shows a noticeable feature at the seasonal lag (around 12), motivating a low-order seasonal MA term. Based on these diagnostics, we will explore three models:    
+ARIMA(0,1,1)(0,1,1)[12]    
+ARIMA(2,1,0)(0,1,1)[12]    
+ARIMA(2,1,0)(0,1,2)[12]
+to evaluate which one best describes the pre-covid series.
+
+```{r}
+# pre-covid ARIMA model
+fit_pre <- Arima(pre_covid,
+                      order=c(0,1,1),
+                      seasonal=list(order=c(0,1,1), period=12))
+summary(fit_pre)
+```
+
+```{r}
+checkresiduals(fit_pre)
+```
+
+
+```{r}
+fit_pre_2 <- Arima(pre_covid,
+                    order = c(2,1,0),
+                    seasonal = list(order = c(0,1,1), period = 12))
+
+summary(fit_pre_2)
+```
+
+```{r}
+checkresiduals(fit_pre_2)
+```
+
+
+```{r}
+fit_pre_3 <- Arima(pre_covid,
+                      order = c(2,1,0),
+                      seasonal = list(order = c(0,1,2), period = 12))
+
+summary(fit_pre_3)
+```
+
+```{r}
+checkresiduals(fit_pre_3)
+```
+```{r}
+# forecast horizon = post covid data length
+h <- length(post_covid)
+
+# forecast using pre-covid model
+fc_pre_model <- forecast(fit_pre_3, h = h)
+```
+
+
+```{r}
+# last 12 months actual
+actual_last12 <- tail(post_covid, 12)
+
+# last 12 months forecast
+forecast_last12 <- tail(fc_pre_model$mean, 12)
+
+# calculate errors
+rmse <- sqrt(mean((forecast_last12 - actual_last12)^2))
+mae  <- mean(abs(forecast_last12 - actual_last12))
+mape <- mean(abs((forecast_last12 - actual_last12)/actual_last12)) * 100
+
+# create table
+error_table <- data.frame(
+  Metric = c("RMSE", "MAE", "MAPE"),
+  Value  = c(rmse, mae, mape)
+)
+
+error_table
+```
+
+
+```{r}
+autoplot(ts_rail, series = "Actual") +
+  autolayer(fc_pre_model, series = "Forecast") +
+  scale_colour_manual(
+    values = c("Actual" = "black",
+               "Forecast" = "blue")
+  ) +
+  labs(
+    title = "Pre-COVID Model Forecast vs Actual Ridership",
+    x = "Time",
+    y = "Ridership"
+  ) +
+  theme_minimal()
+```
+
+
+**Result Interpretation**    
+
+Among the pre-COVID candidate specifications, ARIMA(2,1,0)(0,1,2)[12] provides the best residual adequacy: it yields the largest Ljung–Box p-value and shows the least systematic residual autocorrelation at seasonal multiples. While the residuals are not perfectly white noise -- which is expected for a long historical regime -- we adopt ARIMA(2,1,0)(0,1,2)[12] as the pre-COVID baseline model for regime comparison.
+
+However, the forecast from the pre-COVID model substantially overestimates ridership after 2020. This indicates that the pre-COVID model is not suitable for describing post-COVID ridership patterns.
+
+### Post-Covid Modeling
+
+```{r}
+cat("\n Suggested Non-Seasonal Differencing for Post-Covid Section:", ndiffs(post_covid))
+cat("\n Suggested Seasonal Differencing for Post-Covid Section:", nsdiffs(post_covid))
+```
+
+```{r}
+# apply differencing
+d_post <- 1
+D_post <- 1
+
+x_post <- diff(post_covid, differences = d_post)
+x_post <- diff(x_post, lag = 12, differences = D_post)
+```
+
+
+```{r}
+# explore SARIMA model candidate parameters
+Acf(x_post, main = "Post-COVID: ACF after differencing")
+Pacf(x_post, main = "Post-COVID: PACF after differencing")
+
+eacf(x_post)
+```
+
+After applying the recommended differencing (d = 1 and D = 1 at period 12), we examined the ACF and PACF of the differenced series to assess whether remaining dependence was better captured by low-order AR or MA terms, and we used the EACF table as an additional diagnostic to narrow down plausible (p, q) combinations. Together, these diagnostics suggested a parsimonious low-order non-seasonal ARMA structure (with MA(1) as a leading candidate) and a small seasonal component at the annual lag. Based on this evidence, we proceeded by fitting and comparing a small set of candidate SARIMA specifications—centered on ARIMA(0,1,1)(1,1,0)[12] and a nearby alternative with one additional non-seasonal AR term—each estimated with and without a Box–Cox transformation.
+
+```{r}
+autoplot(post_covid)+
+  labs(
+    title = "Post-Covid Monthly Boardings",
+    y = "Boardings"
+  )
+```
+
+
+```{r}
+# split post_covid into train/test (last 12 months as test)
+n <- length(post_covid)
+train_post <- window(post_covid, end = time(post_covid)[n-12])
+test_post  <- window(post_covid, start = time(post_covid)[n-11])
+```
+
+
+```{r}
+fit_1 <- Arima(train_post,
+        order = c(0,1,1),
+        seasonal = list(order = c(1,1,0), period = 12),
+        lambda = lambda_post,
+        method = "CSS-ML")
+summary(fit_1)
+```
+
+
+```{r}
+fit_2 <- Arima(train_post,
+        order = c(0,1,1),
+        seasonal = list(order = c(1,1,0), period = 12),
+        lambda = NULL,
+        method = "CSS-ML")
+summary(fit_2)
+checkresiduals(fit_2)
+```
+
+```{r}
+fit_3 <- Arima(train_post,
+        order = c(1,1,1),
+        seasonal = list(order = c(1,1,0), period = 12),
+        lambda = lambda_post,
+        method = "CSS-ML")
+summary(fit_3)
+checkresiduals(fit_3)
+```
+
+
+```{r}
+fit_4 <- Arima(train_post,
+        order = c(1,1,1),
+        seasonal = list(order = c(1,1,0), period = 12),
+        lambda = NULL,
+        method = "CSS-ML")
+summary(fit_4)
+checkresiduals(fit_4)
+```
+
+
+```{r}
+library(forecast)
+
+# Forecast for test horizon
+h <- 12
+
+fc1 <- forecast(fit_1, h = h)
+fc2 <- forecast(fit_2, h = h)
+fc3 <- forecast(fit_3, h = h)
+fc4 <- forecast(fit_4, h = h)
+
+# Accuracy metrics
+acc1 <- accuracy(fc1, test_post)
+acc2 <- accuracy(fc2, test_post)
+acc3 <- accuracy(fc3, test_post)
+acc4 <- accuracy(fc4, test_post)
+
+# Create summary table
+model_table <- data.frame(
+  Model = c("fit_1", "fit_2", "fit_3", "fit_4"),
+  
+  AICc = c(fit_1$aicc,
+           fit_2$aicc,
+           fit_3$aicc,
+           fit_4$aicc),
+  
+  RMSE = c(acc1[2,"RMSE"],
+           acc2[2,"RMSE"],
+           acc3[2,"RMSE"],
+           acc4[2,"RMSE"]),
+  
+  MAE = c(acc1[2,"MAE"],
+          acc2[2,"MAE"],
+          acc3[2,"MAE"],
+          acc4[2,"MAE"]),
+  
+  MAPE = c(acc1[2,"MAPE"],
+           acc2[2,"MAPE"],
+           acc3[2,"MAPE"],
+           acc4[2,"MAPE"])
+)
+
+model_table
+```
+
+**Result Interpretation**    
+
+We compared four post-COVID SARIMA specifications:    
+1. ARIMA(0,1,1)(1,1,0)[12] with Box-Cox transformation ($\lambda = 0.831$)    
+2. ARIMA(1,1,1)(1,1,0)[12] with Box-Cox transformation ($\lambda = 0.831$)    
+3. ARIMA(0,1,1)(1,1,0)[12] without Box-Cox transformation    
+4. ARIMA(1,1,1)(1,1,0)[12] without Box-Cox transformation
+
+Residual diagnostics indicated all four models are generally adequate: residuals fluctuated around zero with no obvious trend, the residual ACF showed no strong systematic spikes, and Ljung–Box tests did not indicate substantial remaining autocorrelation.    
+Using the standardized 12-month holdout window, the best model achieved consistently lower out-of-sample error (Test RMSE = $407955.9$; MAE = $327650.2$; MAPE = $3.099\%$). The model also yielded the lowest Theil’s U ($0.422$), indicating improved performance relative to a naïve benchmark.    
+Therefore, we select ARIMA(0,1,1)(1,1,0)[12] with the Box–Cox transformation as our final post-COVID SARIMA forecasting model.
+
+### SARIMA Expanding Window Cross Validation
+
+```{r}
+fit_fn <- function(train) {
+  Arima(train,
+        order = c(0,1,1),
+        seasonal = list(order = c(1,1,0), period = 12),
+        lambda = lambda_post,
+        method = "CSS-ML")
+}
+
+rolling_cv_simple <- function(y, first_end=c(2023,12), last_end=c(2024,11), h=12) {
+
+  # origin times (training end months)
+  origins <- seq(from = time(window(y, end=first_end))[length(window(y, end=first_end))],
+                 to   = time(window(y, end=last_end ))[length(window(y, end=last_end ))],
+                 by   = 1/12)
+
+  out <- data.frame(origin=origins, RMSE=NA, MAE=NA, MAPE=NA)
+
+  for (i in seq_along(origins)) {
+    t_end <- origins[i]
+    train <- window(y, end = t_end)
+    test  <- window(y, start = t_end + 1/12, end = t_end + h/12)
+    if (length(test) < h) next
+
+    fit <- tryCatch(fit_fn(train), error = function(e) NULL)
+    if (is.null(fit)) next
+
+    fc  <- forecast(fit, h=h)
+    acc <- accuracy(fc, test)
+
+    out$RMSE[i] <- acc["Test set","RMSE"]
+    out$MAE[i]  <- acc["Test set","MAE"]
+    out$MAPE[i] <- acc["Test set","MAPE"]
+  }
+
+  out$origin_date  <- as.Date(as.yearmon(out$origin))                 # Date: 2023-12-01
+  out$origin_month <- format(out$origin_date, "%Y-%m")                # String: 2023-12
+  out
+}
+cv_res <- rolling_cv_simple(post_covid)
+```
+
+
+```{r}
+cv_plot_df <- cv_res %>%
+  filter(!is.na(RMSE) & !is.na(MAE)) %>%
+  select(origin_date, RMSE, MAE) %>%
+  pivot_longer(
+    cols = c(RMSE, MAE),
+    names_to = "Metric",
+    values_to = "Value"
+  )
+```
+
+
+```{r}
+ggplot(cv_plot_df, aes(x = origin_date, y = Value, color = Metric)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.2) +
+  scale_x_date(date_labels = "%Y-%m") +
+  scale_color_manual(values = c("RMSE" = "#1f77b4",
+                                "MAE"  = "#d62728")) +
+  labs(
+    title = "Rolling-origin CV (Expanding window, 12-month ahead)",
+    x = "Forecast origin (training end month)",
+    y = "Error",
+    color = "Metric"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "right"
+  )
+```
+
+
+```{r}
+# table + average
+
+cv_res_pretty <- cv_res[, c("origin_month","RMSE","MAE","MAPE")]
+cv_res_pretty
+colMeans(cv_res_pretty[,c("RMSE","MAE","MAPE")], na.rm=TRUE)
+```
+
+
+
+```{r}
+cv_mape_df <- cv_res %>%
+  filter(!is.na(MAPE)) %>%
+  select(origin_date, MAPE)
+
+ggplot(cv_mape_df, aes(x = origin_date, y = MAPE)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.2) +
+  scale_x_date(date_labels = "%Y-%m") +
+  labs(
+    title = "Rolling-origin CV (Expanding window, 12-month ahead)",
+    x = "Forecast origin (training end month)",
+    y = "MAPE (%)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold")
+  )
+```
+
+
+**Result Interpretation**    
+We conducted rolling-origin cross-validation with an expanding training window on the post-COVID monthly series to assess the robustness of our selected SARIMA model. At each monthly forecast origin from 2023-12 through 2024-11, we refit ARIMA(0,1,1)(1,1,0)[12] with a Box–Cox transformation ($\lambda = 0.831$) using all data up to the origin month, then generated a 12-month-ahead forecast and evaluated it on the subsequent 12 months.
+
+Across origins, the model shows reasonably stable performance. Averaged over the rolling folds, the 12-month-ahead errors are RMSE = $5.1856\times10^5$, MAE = $4.3607\times 10^5$, and MAPE = $4.2767\%$. While a small number of origins exhibit higher error (reflecting localized volatility and increased uncertainty in certain periods), there is no persistent deterioration over time, suggesting that forecast accuracy is not overly sensitive to the choice of forecast origin. Overall, this supports the robustness of the selected post-COVID SARIMA specification as a forecasting model.
+
+
+### Holdout Test
+
+```{r}
+fit_final <- fit_1
+summary(fit_final)
+checkresiduals(fit_final)
+```
+
+
+```{r}
+fc <- forecast(fit_final, h = 12)
+
+# build a comparison table: Actual vs Forecast
+actual <- as.numeric(test_post)
+forecast_mean <- as.numeric(fc$mean)
+
+forecast_tbl <- data.frame(
+  Month = as.Date(as.yearmon(time(test_post))),  # month labels
+  Forecast = forecast_mean,
+  Actual = actual
+)
+
+forecast_tbl
+```
+
+
+```{r}
+# forecast plot (local)
+plot_df <- data.frame(
+  Month = forecast_tbl$Month,
+  Actual = forecast_tbl$Actual,
+  Forecast = forecast_tbl$Forecast
+)
+
+ggplot(plot_df, aes(x = Month)) +
+  geom_line(aes(y = Actual, color = "Actual"), linewidth = 1) +
+  geom_line(aes(y = Forecast, color = "Forecast"), linewidth = 1) +
+  labs(title = "Post-COVID 12-Month Forecast: SARIMA",
+       x = "Month", y = "Rail Boardings",
+       color = "") +
+  scale_x_date(date_labels = "%Y-%m") +
+  theme_minimal()
+```
+
+
+```{r}
+# forecast plot (global)
+autoplot(post_covid, series = "Post-Covid Ridership") +
+  autolayer(fc, series = "Forecast", PI = TRUE) +      # forecast mean + intervals
+  autolayer(test_post, series = "Actual") +        # overlay last 12 months actual
+  labs(
+    title = "Forecast vs Actual (Last 12 Months)",
+    x = "Year",
+    y = "Monthly Rail Boardings"
+  ) +
+  theme_minimal()
+```
+
+### Generate 12-Month Ahead Forecast
+
+```{r}
+fit_fc <- Arima(post_covid, #fit model on whole post-covid data
+        order = c(0,1,1),
+        seasonal = list(order = c(1,1,0), period = 12),
+        lambda = lambda_post,
+        method = "CSS-ML")
+summary(fit_final)
+```
+
+
+```{r}
+# forecast next 12 month
+fc_12 <- forecast(fit_fc, h = 12)
+```
+
+```{r}
+
+fc_tbl <- function(fc, level = 95) {
+  stopifnot(inherits(fc, "forecast"))
+  
+  
+  lev_idx <- which(colnames(fc$lower) == paste0(level, "%"))
+  if (length(lev_idx) == 0) {
+
+    lev_idx <- 1
+  }
+  
+
+  t_future <- time(fc$mean)
+  month_ym <- as.yearmon(t_future)
+  
+  data.frame(
+    Month = format(month_ym, "%Y-%m"),
+    Point_Forecast = as.numeric(fc$mean),
+    Lo = as.numeric(fc$lower[, lev_idx]),
+    Hi = as.numeric(fc$upper[, lev_idx]),
+    stringsAsFactors = FALSE
+  )
+}
+
+fc_table_95 <- fc_tbl(fc_12, level = 95)
+fc_table_95
+```
+```{r}
+# 
+y_hist <- fit_fc$x
+hist_df <- data.frame(
+  Month = format(as.yearmon(time(y_hist)), "%Y-%m"),
+  Value = as.numeric(y_hist),
+  Type  = "History"
+)
+
+fc_df <- fc_table_95 %>%
+  mutate(Type = "Forecast")
+
+plot_df <- bind_rows(
+  hist_df %>% rename(Point_Forecast = Value) %>% mutate(Lo = NA_real_, Hi = NA_real_),
+  fc_df
+)
+
+ggplot() +
+  geom_line(data = hist_df,
+            aes(x = as.Date(as.yearmon(Month)), y = Value),
+            linewidth = 0.8) +
+  geom_ribbon(data = fc_df,
+              aes(x = as.Date(as.yearmon(Month)), ymin = Lo, ymax = Hi),
+              alpha = 0.2) +
+  geom_line(data = fc_df,
+            aes(x = as.Date(as.yearmon(Month)), y = Point_Forecast),
+            linewidth = 0.9, linetype = "solid") +
+  geom_point(data = fc_df,
+             aes(x = as.Date(as.yearmon(Month)), y = Point_Forecast),
+             size = 1.2) +
+  labs(
+    title = "Post-COVID: 12-Month Forecast",
+    x = "Month",
+    y = "Boardings"
+  )
+```
+

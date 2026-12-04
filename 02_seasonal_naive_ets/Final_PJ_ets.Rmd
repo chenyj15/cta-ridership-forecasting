@@ -1,0 +1,451 @@
+---
+title: "Final Project ets"
+author: "Vicky Chen"
+date: "2026-02-22"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Exponential smoothing
+
+### Baseline Model
+
+```{r}
+library(dplyr)
+library(lubridate)
+library(forecast)
+library(ggplot2)
+library(tidyr)
+
+df <- read.csv("../data/cleaned_CTA_ridership.csv")
+
+monthly_df <- df %>%
+  mutate(month = floor_date(as.Date(service_date), "month")) %>%
+  group_by(month) %>%
+  summarise(rail_total = sum(rail_boardings, na.rm = TRUE))
+
+rail_ts <- ts(monthly_df$rail_total, start = c(2001, 1), frequency = 12)
+
+autoplot(rail_ts) +
+  ggtitle("Monthly CTA Rail Ridership (2001 - 2025)") +
+  ylab("Total Boardings") + xlab("Year") + theme_minimal()
+
+baseline_ets <- ets(rail_ts)
+print(summary(baseline_ets))
+
+fc_baseline <- forecast(baseline_ets, h = 24)
+
+autoplot(fc_baseline) +
+  ggtitle("Baseline ETS Model Forecast (Trained on Full Data 2001-2025)") +
+  ylab("Monthly Rail Boardings") + 
+  xlab("Year") +
+  theme_minimal()
+
+```
+
+We first fit a baseline ETS model using the entire dataset. The algorithm selected an ETS(A,N,A) model. As expected, applying a single model across the severe structural break caused by COVID-19 yielded suboptimal performance, resulting in a relatively high RMSE and MAPE. So we segment the data into Pre-COVID and Post-COVID periods.
+
+### Pre-Covid Model
+
+```{r}
+ts_pre_covid <- window(rail_ts, end = c(2020, 2))
+ts_post_covid <- window(rail_ts, start = c(2021, 1))
+model_pre <- ets(ts_pre_covid)
+summary(model_pre)
+```
+
+
+
+
+
+```{r}
+test_final <- window(rail_ts, start = c(2024, 12))
+
+h_long <- 69
+fc_pre_to_2025 <- forecast(model_pre, h = h_long)
+
+acc_fail <- accuracy(fc_pre_to_2025, test_final)
+
+cat("\n=== Accuracy of Pre-COVID Model on 2025 Data ===\n")
+print(acc_fail)
+
+p_fail <- autoplot(window(rail_ts, start = c(2018, 1))) +
+  autolayer(fc_pre_to_2025$mean, series = "Pre-COVID Prediction (If no COVID)", 
+            linetype = "dashed", linewidth = 1) +
+  autolayer(test_final, series = "Actual Post-COVID Data", linewidth = 1.2) +
+  ggtitle("Structural Break Evidence: Pre-COVID Model Overestimates 2025") +
+  ylab("Rail Boardings") + xlab("Year") +
+  scale_color_manual(values = c("Pre-COVID Prediction (If no COVID)" = "red", 
+                                "Actual Post-COVID Data" = "black")) +
+  theme_minimal()
+
+print(p_fail)
+```
+The massive, sustained gap between the two lines confirms a Structural Break. This proves that pre-2020 data is an unreliable predictor for the future, as it fails to account for permanent shifts like hybrid work and altered commuting behaviors.
+This visual evidence justifies our decision to "prune" the historical data and build our final ets models exclusively on post-2021 recovery data to ensure forecast accuracy.
+
+### Post-Covid Model
+
+#### A,A,A
+
+To establish our baseline for the Post-COVID data, we first let the algorithm automatically select the best fit. It chose an ETS(A,A,A) model, meaning it applied purely additive components for error, trend, and seasonality.
+
+The Ljung-Box test returned a high p-value of 0.7, which is a great sign, confirming that our residuals are strictly white noise and the model successfully captured all the underlying patterns. The training MAPE was 4.09%, giving us a solid, reliable baseline to work from.
+
+#### A,Ad,A
+
+Logically, ridership recovery won't grow infinitely, it will eventually level off. So, we forced a damped trend. This brought our training MAPE down to 3.98%.
+
+#### M,A,M
+
+Next, we tested if a multiplicative approach could better capture the expanding variance in the post-pandemic recovery. We specified an M,A,M framework, but interestingly, the algorithm optimized it by adding a damped trend as well, resulting in an ETS(M,Ad,M). The residuals here were also white noise, with a slightly higher training MAPE of 4.39%.
+
+```{r}
+train_final <- window(ts_post_covid, end = c(2024, 11))
+test_final <- window(ts_post_covid, start = c(2024, 12))
+
+model_auto <- ets(train_final) 
+model_aad <- ets(train_final, model = "AAA", damped = TRUE)
+model_mam <- ets(train_final, model = "MAM")
+
+fc_auto <- forecast(model_auto, h = 12)
+fc_aad  <- forecast(model_aad, h = 12)
+fc_mam  <- forecast(model_mam, h = 12)
+
+acc_auto <- accuracy(fc_auto, test_final)["Test set", c("RMSE", "MAE", "MAPE")]
+acc_aad  <- accuracy(fc_aad, test_final)["Test set", c("RMSE", "MAE", "MAPE")]
+acc_mam  <- accuracy(fc_mam, test_final)["Test set", c("RMSE", "MAE", "MAPE")]
+
+comparison_table <- data.frame(
+  Model = c("Auto ETS (A,A,A)", "Forced Damped ETS (A,Ad,A)", "Manual ETS (M,A,M)"),
+  RMSE = round(c(acc_auto["RMSE"], acc_aad["RMSE"], acc_mam["RMSE"]), 2),
+  MAE = round(c(acc_auto["MAE"], acc_aad["MAE"], acc_mam["MAE"]), 2),
+  MAPE = round(c(acc_auto["MAPE"], acc_aad["MAPE"], acc_mam["MAPE"]), 2)
+)
+
+print(comparison_table)
+
+p_compare <- autoplot(window(train_final, start = c(2023, 1))) + 
+  autolayer(fc_auto$mean, series="Auto (A,A,A)", linewidth=0.8, linetype="dashed") +
+  autolayer(fc_aad$mean, series="Forced Damped (A,Ad,A)", linewidth=0.8, linetype="dotdash") +
+  autolayer(fc_mam$mean, series="Manual (M,A,M)", linewidth=1.2) + # 把 MAM 画上去
+  autolayer(test_final, series="Actual Data", linewidth=1.2, color="black") +
+  ggtitle("Model Comparison on Test Set: Auto vs Damped vs Multiplicative") +
+  ylab("Ridership") + xlab("Year") + 
+  scale_color_manual(values = c("Auto (A,A,A)" = "red", 
+                                "Forced Damped (A,Ad,A)" = "orange", 
+                                "Manual (M,A,M)" = "blue", 
+                                "Actual Data" = "black")) +
+  theme_minimal()
+
+print(p_compare)
+
+p_mam <- autoplot(fc_mam) +
+  autolayer(test_final, series="Actual Future Data", linewidth=1.2, color="black") +
+  ggtitle("The New Normal: Forecasting Future Ridership (ETS M,A,M)") +
+  ylab("Rail Boardings") + xlab("Year") +
+  theme_minimal()
+
+p_aaa <- autoplot(fc_auto) +
+  autolayer(test_final, series="Actual Future Data", linewidth=1.2, color="black") +
+  ggtitle("The New Normal: Forecasting Future Ridership (Auto ETS A,A,A)") +
+  ylab("Rail Boardings") + xlab("Year") +
+  theme_minimal()
+
+p_aad <- autoplot(fc_aad) +
+  autolayer(test_final, series="Actual Future Data", linewidth=1.2, color="black") +
+  ggtitle("The New Normal: Forecasting Future Ridership (ETS A,Ad,A)") +
+  ylab("Rail Boardings") + xlab("Year") +
+  theme_minimal()
+
+print(p_mam)
+print(p_aaa)
+print(p_aad)
+```
+
+```{r}
+cat("\n=== Summary for Manual ETS (M,A,M) ===\n")
+print(summary(model_mam))
+checkresiduals(model_mam)
+
+cat("\n=== Summary for Auto ETS (A,A,A) ===\n")
+print(summary(model_auto))
+checkresiduals(model_auto)
+
+cat("\n=== Summary for Forced Damped ETS (A,Ad,A) ===\n")
+print(summary(model_aad))
+checkresiduals(model_aad)
+```
+
+When we tested all three against our 12-month unseen holdout set, the narrative flipped entirely. The Multiplicative model, which had the worst training error, achieved the best Test MAPE at 2.51%.
+
+However, winning a single 12-month window can sometimes be subject to seasonal anomalies or pure luck. To eliminate luck, we performed Time Series Cross-Validation across 12 rolling windows.
+
+### Cross-Validation
+
+```{r}
+library(forecast)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+
+f_aaa <- function(y, h) {
+  tryCatch({ forecast(ets(y, model = "AAA"), h = h) }, 
+           error = function(e) { list(mean = rep(NA, h)) })
+}
+
+f_aad <- function(y, h) {
+  tryCatch({ forecast(ets(y, model = "AAA", damped = TRUE), h = h) }, 
+           error = function(e) { list(mean = rep(NA, h)) })
+}
+
+f_mam <- function(y, h) {
+  tryCatch({ forecast(ets(y, model = "MAM"), h = h) }, 
+           error = function(e) { list(mean = rep(NA, h)) })
+}
+
+cv_err_aaa <- tsCV(ts_post_covid, f_aaa, h = 12, initial = 24)
+cv_err_aad <- tsCV(ts_post_covid, f_aad, h = 12, initial = 24)
+cv_err_mam <- tsCV(ts_post_covid, f_mam, h = 12, initial = 24)
+
+start_idx <- 36 
+end_idx <- 47   
+origin_dates <- seq(as.Date("2023-12-01"), as.Date("2024-11-01"), by = "month")
+num_windows <- length(origin_dates)
+
+calculate_metrics <- function(cv_errors, actual_ts) {
+  rmse_vals <- numeric(num_windows)
+  mae_vals <- numeric(num_windows)
+  mape_vals <- numeric(num_windows)
+  
+  for(i in seq_along(origin_dates)) {
+    current_row <- start_idx + i - 1
+    errs <- cv_errors[current_row, ] 
+    
+    actuals <- as.numeric(actual_ts)[(current_row + 1):(current_row + 12)]
+    
+    rmse_vals[i] <- sqrt(mean(errs^2, na.rm = TRUE))
+    mae_vals[i] <- mean(abs(errs), na.rm = TRUE)
+    mape_vals[i] <- mean(abs(errs / actuals) * 100, na.rm = TRUE)
+  }
+  return(data.frame(RMSE = rmse_vals, MAE = mae_vals, MAPE = mape_vals))
+}
+
+cv_results <- data.frame(
+  Origin_Date = rep(origin_dates, 3),
+  Model = rep(c("Auto (A,A,A)", "Damped (A,Ad,A)", "Manual (M,A,M)"), each = num_windows)
+)
+
+cv_results[cv_results$Model == "Auto (A,A,A)", c("RMSE", "MAE", "MAPE")] <- calculate_metrics(cv_err_aaa, ts_post_covid)
+cv_results[cv_results$Model == "Damped (A,Ad,A)", c("RMSE", "MAE", "MAPE")] <- calculate_metrics(cv_err_aad, ts_post_covid)
+cv_results[cv_results$Model == "Manual (M,A,M)", c("RMSE", "MAE", "MAPE")] <- calculate_metrics(cv_err_mam, ts_post_covid)
+
+
+cv_summary <- cv_results %>%
+  group_by(Model) %>%
+  summarise(
+    Avg_RMSE = round(mean(RMSE, na.rm = TRUE), 2),
+    Avg_MAE  = round(mean(MAE, na.rm = TRUE), 2),
+    Avg_MAPE = round(mean(MAPE, na.rm = TRUE), 2)
+  ) %>%
+  arrange(Avg_MAPE) 
+
+cat("\n=== Time Series Cross-Validation Summary (Average across 12 windows) ===\n")
+print(cv_summary)
+
+p_cv_mape <- ggplot(cv_results, aes(x = Origin_Date, y = MAPE, color = Model, group = Model)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 2.5) +
+  scale_x_date(date_labels = "%Y-%m", date_breaks = "1 month") +
+  scale_color_manual(values = c("Auto (A,A,A)" = "red", 
+                                "Damped (A,Ad,A)" = "orange", 
+                                "Manual (M,A,M)" = "blue")) +
+  labs(
+    title = "Cross-Validation Showdown: Rolling 12-Month MAPE",
+    x = "Forecast Origin (Training End Month)",
+    y = "Test MAPE (%)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "bottom",
+        legend.title = element_blank()) 
+
+print(p_cv_mape)
+```
+
+```{r}
+rmse_aaa <- numeric(length(origin_dates))
+mae_aaa  <- numeric(length(origin_dates))
+mape_aaa <- numeric(length(origin_dates))
+
+for(i in seq_along(origin_dates)) {
+  current_row <- start_idx + i - 1
+  errs_12h <- cv_err_aaa[current_row, ]
+  actuals_12h <- as.numeric(ts_post_covid[(current_row + 1):(current_row + 12)])
+  
+  rmse_aaa[i] <- sqrt(mean(errs_12h^2, na.rm = TRUE))
+  mae_aaa[i]  <- mean(abs(errs_12h), na.rm = TRUE)
+  mape_aaa[i] <- mean(abs(errs_12h / actuals_12h), na.rm = TRUE) * 100
+}
+
+cv_plot_df_aaa <- data.frame(
+  origin_date = rep(origin_dates, 2),
+  Value = c(rmse_aaa, mae_aaa),
+  Metric = rep(c("RMSE", "MAE"), each = length(origin_dates))
+)
+
+p_rmse_mae_aaa <- ggplot(cv_plot_df_aaa, aes(x = origin_date, y = Value, color = Metric)) +
+  geom_line(linewidth = 0.8) + geom_point(size = 1.2) +
+  scale_x_date(date_labels = "%Y-%m", date_breaks = "1 month") +
+  scale_color_manual(values = c("RMSE" = "#1f77b4", "MAE"  = "#d62728")) +
+  labs(
+    title = "Auto ETS (A,A,A): Rolling-origin CV",
+    subtitle = "RMSE and MAE across 12 consecutive 1-year horizons",
+    x = "Forecast Origin (Training End Month)", y = "Error", color = "Metric"
+  ) + theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), axis.text.x = element_text(angle = 45, hjust = 1))
+
+avg_mape_aaa <- mean(mape_aaa)
+mape_df_aaa <- data.frame(origin_date = origin_dates, MAPE = mape_aaa)
+
+p_mape_aaa <- ggplot(mape_df_aaa, aes(x = origin_date, y = MAPE)) +
+  geom_line(color = "#2ca02c", linewidth = 1) + geom_point(color = "#d62728", size = 2) +
+  scale_x_date(date_labels = "%Y-%m", date_breaks = "1 month") +
+  labs(
+    title = "Auto ETS (A,A,A): Rolling-origin MAPE",
+    subtitle = paste("Average MAPE across 12 windows:", round(avg_mape_aaa, 2), "%"),
+    x = "Forecast Origin (Training End Month)", y = "MAPE (%)"
+  ) + theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), axis.text.x = element_text(angle = 45, hjust = 1))
+
+print(p_rmse_mae_aaa)
+print(p_mape_aaa)
+
+cat("\n=== Auto ETS (A,A,A) Expanding Window CV Results ===\n")
+cat("Average MAPE across 12 windows:", round(avg_mape_aaa, 2), "%\n")
+cat("Average RMSE across 12 windows:", round(mean(rmse_aaa), 2), "\n")
+```
+
+The yellow line, representing our Forced Damped model (A,Ad,A), sits firmly at the bottom and remains highly stable across the entire timeline.
+
+In contrast, the red and blue lines struggle with noticeably higher error rates prior to June 2024. It’s only after June that they finally converge and intertwine with the yellow line.
+
+While the Auto algorithm initially selected ETS(A,A,A) based purely on the AICc penalty for model complexity, our rigorous Cross-Validation reveals a different truth. The Forced Damped trend—A,Ad,A—provided superior out-of-sample robustness, achieving the lowest average CV MAPE of 4.19%.
+
+It strikes the perfect balance: it doesn't over-extrapolate the recovery trend like the Auto model, and it doesn't overreact to variance like the Multiplicative model. Therefore, our definitive choice for the ETS framework is the Forced Damped ETS(A,Ad,A).
+
+```{r}
+# ==========================================
+# Forced Damped ETS (A,Ad,A) CV Plots
+# ==========================================
+rmse_aad <- numeric(length(origin_dates))
+mae_aad  <- numeric(length(origin_dates))
+mape_aad <- numeric(length(origin_dates))
+
+for(i in seq_along(origin_dates)) {
+  current_row <- start_idx + i - 1
+  errs_12h <- cv_err_aad[current_row, ]
+  actuals_12h <- as.numeric(ts_post_covid[(current_row + 1):(current_row + 12)])
+  
+  rmse_aad[i] <- sqrt(mean(errs_12h^2, na.rm = TRUE))
+  mae_aad[i]  <- mean(abs(errs_12h), na.rm = TRUE)
+  mape_aad[i] <- mean(abs(errs_12h / actuals_12h), na.rm = TRUE) * 100
+}
+
+cv_plot_df_aad <- data.frame(
+  origin_date = rep(origin_dates, 2),
+  Value = c(rmse_aad, mae_aad),
+  Metric = rep(c("RMSE", "MAE"), each = length(origin_dates))
+)
+
+p_rmse_mae_aad <- ggplot(cv_plot_df_aad, aes(x = origin_date, y = Value, color = Metric)) +
+  geom_line(linewidth = 0.8) + geom_point(size = 1.2) +
+  scale_x_date(date_labels = "%Y-%m", date_breaks = "1 month") +
+  scale_color_manual(values = c("RMSE" = "#1f77b4", "MAE"  = "#d62728")) +
+  labs(
+    title = "Forced Damped ETS (A,Ad,A): Rolling-origin CV",
+    subtitle = "RMSE and MAE across 12 consecutive 1-year horizons",
+    x = "Forecast Origin (Training End Month)", y = "Error", color = "Metric"
+  ) + theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), axis.text.x = element_text(angle = 45, hjust = 1))
+
+avg_mape_aad <- mean(mape_aad)
+mape_df_aad <- data.frame(origin_date = origin_dates, MAPE = mape_aad)
+
+p_mape_aad <- ggplot(mape_df_aad, aes(x = origin_date, y = MAPE)) +
+  geom_line(color = "#2ca02c", linewidth = 1) + geom_point(color = "#d62728", size = 2) +
+  scale_x_date(date_labels = "%Y-%m", date_breaks = "1 month") +
+  labs(
+    title = "Forced Damped ETS (A,Ad,A): Rolling-origin MAPE",
+    subtitle = paste("Average MAPE across 12 windows:", round(avg_mape_aad, 2), "%"),
+    x = "Forecast Origin (Training End Month)", y = "MAPE (%)"
+  ) + theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), axis.text.x = element_text(angle = 45, hjust = 1))
+
+print(p_rmse_mae_aad)
+print(p_mape_aad)
+
+cat("\n=== Forced Damped ETS (A,Ad,A) Expanding Window CV Results ===\n")
+cat("Average MAPE across 12 windows:", round(avg_mape_aad, 2), "%\n")
+cat("Average RMSE across 12 windows:", round(mean(rmse_aad), 2), "\n")
+```
+
+```{r}
+# ==========================================
+# Manual ETS (M,A,M) CV Plots
+# ==========================================
+rmse_mam <- numeric(length(origin_dates))
+mae_mam  <- numeric(length(origin_dates))
+mape_mam <- numeric(length(origin_dates))
+
+for(i in seq_along(origin_dates)) {
+  current_row <- start_idx + i - 1
+  errs_12h <- cv_err_mam[current_row, ]
+  actuals_12h <- as.numeric(ts_post_covid[(current_row + 1):(current_row + 12)])
+  
+  rmse_mam[i] <- sqrt(mean(errs_12h^2, na.rm = TRUE))
+  mae_mam[i]  <- mean(abs(errs_12h), na.rm = TRUE)
+  mape_mam[i] <- mean(abs(errs_12h / actuals_12h), na.rm = TRUE) * 100
+}
+
+cv_plot_df_mam <- data.frame(
+  origin_date = rep(origin_dates, 2),
+  Value = c(rmse_mam, mae_mam),
+  Metric = rep(c("RMSE", "MAE"), each = length(origin_dates))
+)
+
+p_rmse_mae_mam <- ggplot(cv_plot_df_mam, aes(x = origin_date, y = Value, color = Metric)) +
+  geom_line(linewidth = 0.8) + geom_point(size = 1.2) +
+  scale_x_date(date_labels = "%Y-%m", date_breaks = "1 month") +
+  scale_color_manual(values = c("RMSE" = "#1f77b4", "MAE"  = "#d62728")) +
+  labs(
+    title = "Manual ETS (M,A,M): Rolling-origin CV (Expanding Window)",
+    subtitle = "RMSE and MAE across 12 consecutive 1-year horizons",
+    x = "Forecast Origin (Training End Month)", y = "Error", color = "Metric"
+  ) + theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), axis.text.x = element_text(angle = 45, hjust = 1))
+
+avg_mape_mam <- mean(mape_mam)
+mape_df_mam <- data.frame(origin_date = origin_dates, MAPE = mape_mam)
+
+p_mape_mam <- ggplot(mape_df_mam, aes(x = origin_date, y = MAPE)) +
+  geom_line(color = "#2ca02c", linewidth = 1) + geom_point(color = "#d62728", size = 2) +
+  scale_x_date(date_labels = "%Y-%m", date_breaks = "1 month") +
+  labs(
+    title = "Manual ETS (M,A,M): Rolling-origin MAPE (Expanding Window)",
+    subtitle = paste("Average MAPE across 12 windows:", round(avg_mape_mam, 2), "%"),
+    x = "Forecast Origin (Training End Month)", y = "MAPE (%)"
+  ) + theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), axis.text.x = element_text(angle = 45, hjust = 1))
+
+print(p_rmse_mae_mam)
+print(p_mape_mam)
+
+cat("\n=== Manual ETS (M,A,M) Expanding Window CV Results ===\n")
+cat("Average MAPE across 12 windows:", round(avg_mape_mam, 2), "%\n")
+cat("Average RMSE across 12 windows:", round(mean(rmse_mam), 2), "\n")
+```
