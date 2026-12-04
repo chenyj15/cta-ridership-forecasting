@@ -4,15 +4,6 @@ Final group project for **ADSP 31006 — Time Series Analysis and Forecasting** 
 
 We forecast monthly Chicago Transit Authority (CTA) rail boardings from 25 years of daily ridership data (Jan 2001 – Nov 2025) and compare a seasonal naive baseline, regression models, exponential smoothing (ETS), and SARIMA. A central theme is the COVID-19 structural break: average monthly rail boardings fell about 46% after 2020, so a single model fit to the full history forecasts poorly.
 
-## Team
-
-| Member | Part |
-|---|---|
-| Lucy Lu | Data cleaning (Python) |
-| Vicky Chen | Seasonal naive baseline, exponential smoothing (ETS) |
-| Lin Xi | Regression models (MLR, GLS, regression with ARIMA errors) |
-| Ginger Zhou | SARIMA |
-
 ## Data
 
 - **Source:** [CTA – Ridership – Daily Boarding Totals](https://data.cityofchicago.org/Transportation/CTA-Ridership-Daily-Boarding-Totals/6iiy-9s97/about_data), City of Chicago Data Portal (downloaded 2026-02-19)
